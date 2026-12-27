@@ -14,6 +14,9 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Threading.Tasks;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
 using Windows.Foundation;
 using Windows.Gaming.Input;
 using Windows.Graphics.DirectX.Direct3D11;
@@ -113,6 +116,10 @@ namespace HololensGo
         private const float AutoPlayThrowInterval = 0.4f;
         private const float StateExportInterval = 0.5f;
         private const string StateFileName = "hololensgo_state.txt";
+        private TcpListener stateListener;
+        private CancellationTokenSource stateCts;
+        private bool stateServerStarted = false;
+        private const int StatePort = 8099;
 
         public HololensGoMain(DeviceResources deviceResources)
         {
@@ -294,6 +301,7 @@ namespace HololensGo
                 float dt = (float)timer.ElapsedSeconds;
                 runElapsed += dt;
                 exportTimer += dt;
+                if (!stateServerStarted) { stateServerStarted = true; StartStateServer(); }
                 if (spatialTrackingActive)
                 {
                     // GameSession uses fixed substeps, swept collisions, a projectile budget,
@@ -426,6 +434,19 @@ namespace HololensGo
         }
 
         /// <summary>
+        /// Returns the current GameSession state as a single line (for file export and HTTP readout).
+        /// </summary>
+        string GetStateLine()
+        {
+            var t = gameSession.TargetPosition;
+            return string.Format(
+                "Score={0};Combo={1};Hits={2};Misses={3};BestCombo={4};TargetVisible={5};Potatoes={6};Elapsed={7:F2};TargetX={8:F3};TargetY={9:F3};TargetZ={10:F3}",
+                gameSession.Score, gameSession.Combo, gameSession.Hits, gameSession.Misses, gameSession.BestCombo,
+                gameSession.TargetVisible ? 1 : 0, gameSession.Potatoes.Count, gameSession.ElapsedSeconds,
+                t.X, t.Y, t.Z);
+        }
+
+        /// <summary>
         /// Writes the current GameSession state to the app's LocalFolder for e2e inspection.
         /// </summary>
         void ExportState()
@@ -434,17 +455,53 @@ namespace HololensGo
             {
                 var folder = Windows.Storage.ApplicationData.Current.LocalFolder;
                 var path = System.IO.Path.Combine(folder.Path, StateFileName);
-                var t = gameSession.TargetPosition;
-                string line = string.Format(
-                    "Score={0};Combo={1};Hits={2};Misses={3};BestCombo={4};TargetVisible={5};Potatoes={6};Elapsed={7:F2};TargetX={8:F3};TargetY={9:F3};TargetZ={10:F3}",
-                    gameSession.Score, gameSession.Combo, gameSession.Hits, gameSession.Misses, gameSession.BestCombo,
-                    gameSession.TargetVisible ? 1 : 0, gameSession.Potatoes.Count, gameSession.ElapsedSeconds,
-                    t.X, t.Y, t.Z);
-                System.IO.File.WriteAllText(path, line);
+                System.IO.File.WriteAllText(path, GetStateLine());
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine("state export failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Starts a tiny loopback HTTP server on localhost:<StatePort> serving /state, so the
+        /// host/QGA can read the live state without touching the UWP sandbox.
+        /// </summary>
+        void StartStateServer()
+        {
+            try
+            {
+                stateCts = new CancellationTokenSource();
+                stateListener = new TcpListener(System.Net.IPAddress.Loopback, StatePort);
+                stateListener.Start();
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        while (!stateCts.IsCancellationRequested)
+                        {
+                            TcpClient client = stateListener.AcceptTcpClient();
+                            try
+                            {
+                                NetworkStream stream = client.GetStream();
+                                byte[] buf = new byte[256];
+                                int read = stream.Read(buf, 0, buf.Length);
+                                string body = GetStateLine();
+                                string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " + body.Length + "\r\n\r\n" + body;
+                                byte[] respBytes = System.Text.Encoding.ASCII.GetBytes(resp);
+                                stream.Write(respBytes, 0, respBytes.Length);
+                                stream.Close();
+                            }
+                            catch { }
+                            finally { client.Close(); }
+                        }
+                    }
+                    catch { }
+                });
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("state server failed: " + ex.Message);
             }
         }
 
