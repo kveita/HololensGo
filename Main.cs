@@ -424,7 +424,7 @@ namespace HololensGo
             float dist = delta.Length();
             if (dist < 0.05f) return;
             Vector3 dir = delta / dist;
-            float speed = Math.Min(dist / 0.35f, 15f); // fast enough to reach before the target drifts
+            float speed = Math.Min(dist / 0.15f, 50f); // fast: short flight minimizes gravity drop so the throw hits the floor-level target
             gameSession.TryThrow(new Potato
             {
                 Position = origin + dir * 0.1f,

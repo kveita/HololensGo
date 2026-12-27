@@ -315,4 +315,53 @@ public class GameplayE2ETests
         Assert.AreEqual(300, s11.Score - s10.Score, "the 11th hit should be capped at 300 (bonus 8)");
         Assert.AreEqual(300, 100 + Math.Min(11 - 1, 8) * 25, "combo 11 marginal is capped at 300");
     }
+
+    [TestMethod]
+    public void E2E_AutoplayDriverAccumulatesHitsAndScore()
+    {
+        // Simulates the app's autoplay driver (Main.cs DoAutoThrow): throw toward the live
+        // target on a fixed interval, budget-limited; assert hits/score increase over time.
+        var s = new GameSession
+        {
+            TargetRespawnDelaySeconds = 0.2f,
+            TargetDriftRadiusMeters = 0.2f,
+            TargetBobHeightMeters = 0f,
+            TargetDriftRadiansPerSecond = 1.0f,
+        };
+        s.SpawnTarget(new Vector3(0f, 0f, -1.5f));
+        Advance(s, 0.5f); // let the target become visible/drifted before the autoplay starts
+        const float ThrowInterval = 0.4f;
+        const float SpeedDivisor = 0.15f;
+        const float MaxSpeed = 50f;
+        float nextThrow = 0f;
+        int throws = 0;
+        int half = (int)(10f / 0.05f);
+        int total = (int)(20f / 0.05f);
+        int hitsMid = 0, scoreMid = 0;
+        for (int i = 0; i < total; i++)
+        {
+            if (s.ElapsedSeconds >= nextThrow && s.Potatoes.Count < GameSession.MaxActivePotatoes && s.TargetVisible)
+            {
+                Vector3 origin = new Vector3(0f, 1.6f, 0f); // head height (mirrors app headPose origin)
+                Vector3 target = s.TargetPosition;
+                Vector3 delta = target - origin;
+                float dist = delta.Length();
+                if (dist > 0.05f)
+                {
+                    Vector3 dir = delta / dist;
+                    float speed = Math.Min(dist / SpeedDivisor, MaxSpeed);
+                    s.TryThrow(new Potato { Position = origin + dir * 0.1f, Velocity = dir * speed, Lifetime = 0f });
+                    throws++;
+                }
+                nextThrow = s.ElapsedSeconds + ThrowInterval;
+            }
+            s.Update(0.05f, Zero, 0f);
+            if (i == half) { hitsMid = s.Hits; scoreMid = s.Score; }
+        }
+        Assert.IsTrue(throws > 0, "autoplay should have thrown");
+        Assert.IsTrue(s.Hits > hitsMid, $"autoplay hits should increase over time ({hitsMid}->{s.Hits})");
+        Assert.IsTrue(s.Score > scoreMid, $"autoplay score should increase over time ({scoreMid}->{s.Score})");
+        Assert.IsTrue(s.Hits > 0 && s.Score > 0, "autoplay should score");
+        Assert.IsTrue(float.IsFinite(s.Score) && float.IsFinite(s.Hits), "score/hits should be finite");
+    }
 }
