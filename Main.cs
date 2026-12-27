@@ -13,10 +13,12 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading.Tasks;
+using System.IO;
 using Windows.Foundation;
 using Windows.Gaming.Input;
 using Windows.Graphics.DirectX.Direct3D11;
 using Windows.Graphics.Holographic;
+using Windows.Storage;
 using Windows.Perception.Spatial;
 using Windows.UI.Input.Spatial;
 
@@ -101,6 +103,16 @@ namespace HololensGo
         // Fallback: activate tracking after this many seconds if Perception Simulation never connects (emulator).
         private float trackingFallbackTimer = 0f;
         private const float TRACKING_FALLBACK_SECONDS = 5.0f;
+
+        // Autoplay driver + state exporter for app-level e2e (drive throws, read score).
+        private float runElapsed = 0f;
+        private float exportTimer = 0f;
+        private float lastAutoThrowTime = -1f;
+        private bool autoPlayActive = false;
+        private const float AutoPlayDelaySeconds = 4f;
+        private const float AutoPlayThrowInterval = 0.4f;
+        private const float StateExportInterval = 0.5f;
+        private const string StateFileName = "hololensgo_state.txt";
 
         public HololensGoMain(DeviceResources deviceResources)
         {
@@ -280,6 +292,8 @@ namespace HololensGo
                 }
 
                 float dt = (float)timer.ElapsedSeconds;
+                runElapsed += dt;
+                exportTimer += dt;
                 if (spatialTrackingActive)
                 {
                     // GameSession uses fixed substeps, swept collisions, a projectile budget,
@@ -310,6 +324,25 @@ namespace HololensGo
 
                         mickeyRenderer.IsVisible = gameSession.TargetVisible;
                         mickeyRenderer.Update(dt);
+                    }
+
+                    // Autoplay driver (e2e): once the target is up, throw at the live target.
+                    if (gameSession.TargetVisible && latestHeadPose != null &&
+                        runElapsed >= SECONDS_BEFORE_SPAWN + AutoPlayDelaySeconds)
+                    {
+                        autoPlayActive = true;
+                    }
+                    if (autoPlayActive && gameSession.TargetVisible && latestHeadPose != null &&
+                        runElapsed - lastAutoThrowTime >= AutoPlayThrowInterval &&
+                        gameSession.Potatoes.Count < GameSession.MaxActivePotatoes)
+                    {
+                        DoAutoThrow(latestHeadPose);
+                        lastAutoThrowTime = runElapsed;
+                    }
+                    if (exportTimer >= StateExportInterval)
+                    {
+                        exportTimer = 0f;
+                        ExportState();
                     }
                 }
                 else if (mickeyRenderer != null)
@@ -368,6 +401,50 @@ namespace HololensGo
             if (!wasAccepted)
             {
                 Debug.WriteLine("Potato throw ignored because the active projectile budget is full.");
+            }
+        }
+
+        /// <summary>
+        /// Autoplay throw aimed at the live target position (for e2e / hands-free play).
+        /// </summary>
+        void DoAutoThrow(SpatialPointerPose headPose)
+        {
+            if (headPose == null) return;
+            Vector3 origin = headPose.Head.Position;
+            Vector3 target = gameSession.TargetPosition;
+            Vector3 delta = target - origin;
+            float dist = delta.Length();
+            if (dist < 0.05f) return;
+            Vector3 dir = delta / dist;
+            float speed = Math.Min(dist / 0.35f, 15f); // fast enough to reach before the target drifts
+            gameSession.TryThrow(new Potato
+            {
+                Position = origin + dir * 0.1f,
+                Velocity = dir * speed,
+                Lifetime = 0f
+            });
+        }
+
+        /// <summary>
+        /// Writes the current GameSession state to the app's LocalFolder for e2e inspection.
+        /// </summary>
+        void ExportState()
+        {
+            try
+            {
+                var folder = Windows.Storage.ApplicationData.Current.LocalFolder;
+                var path = System.IO.Path.Combine(folder.Path, StateFileName);
+                var t = gameSession.TargetPosition;
+                string line = string.Format(
+                    "Score={0};Combo={1};Hits={2};Misses={3};BestCombo={4};TargetVisible={5};Potatoes={6};Elapsed={7:F2};TargetX={8:F3};TargetY={9:F3};TargetZ={10:F3}",
+                    gameSession.Score, gameSession.Combo, gameSession.Hits, gameSession.Misses, gameSession.BestCombo,
+                    gameSession.TargetVisible ? 1 : 0, gameSession.Potatoes.Count, gameSession.ElapsedSeconds,
+                    t.X, t.Y, t.Z);
+                System.IO.File.WriteAllText(path, line);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("state export failed: " + ex.Message);
             }
         }
 
