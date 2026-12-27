@@ -116,7 +116,7 @@ namespace HololensGo
         private const float AutoPlayThrowInterval = 0.4f;
         private const float StateExportInterval = 0.5f;
         private const string StateFileName = "hololensgo_state.txt";
-        private TcpListener stateListener;
+        private Socket stateListener;
         private CancellationTokenSource stateCts;
         private bool stateServerStarted = false;
         private const int StatePort = 8099;
@@ -472,28 +472,27 @@ namespace HololensGo
             try
             {
                 stateCts = new CancellationTokenSource();
-                stateListener = new TcpListener(System.Net.IPAddress.Loopback, StatePort);
-                stateListener.Start();
+                stateListener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                stateListener.Bind(new IPEndPoint(IPAddress.Loopback, StatePort));
+                stateListener.Listen(16);
                 Task.Run(() =>
                 {
                     try
                     {
                         while (!stateCts.IsCancellationRequested)
                         {
-                            TcpClient client = stateListener.AcceptTcpClient();
+                            Socket client = stateListener.Accept();
                             try
                             {
-                                NetworkStream stream = client.GetStream();
                                 byte[] buf = new byte[256];
-                                int read = stream.Read(buf, 0, buf.Length);
+                                int read = client.Receive(buf, 0, buf.Length, SocketFlags.None);
                                 string body = GetStateLine();
                                 string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " + body.Length + "\r\n\r\n" + body;
                                 byte[] respBytes = System.Text.Encoding.ASCII.GetBytes(resp);
-                                stream.Write(respBytes, 0, respBytes.Length);
-                                stream.Close();
+                                client.Send(respBytes, 0, respBytes.Length, SocketFlags.None);
                             }
                             catch { }
-                            finally { client.Close(); }
+                            finally { try { client.Close(); } catch { } }
                         }
                     }
                     catch { }
