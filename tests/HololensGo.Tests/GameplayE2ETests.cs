@@ -364,4 +364,30 @@ public class GameplayE2ETests
         Assert.IsTrue(s.Hits > 0 && s.Score > 0, "autoplay should score");
         Assert.IsTrue(float.IsFinite(s.Score) && float.IsFinite(s.Hits), "score/hits should be finite");
     }
+
+    [TestMethod]
+    public void E2E_PerfectThrowHeadshotBonus()
+    {
+        // Opt-in perfect-throw (headshot) bonus: a center hit (closest approach < PerfectThrowRadiusMeters)
+        // scores +PerfectThrowBonusPoints; an edge hit (within target radius but outside the perfect radius) does not.
+        var s = new GameSession
+        {
+            TargetRespawnDelaySeconds = 0.5f,
+            PerfectThrowEnabled = true,
+            PerfectThrowRadiusMeters = 0.05f,
+            PerfectThrowBonusPoints = 150,
+        };
+        s.SpawnTarget(new Vector3(0f, 0f, -1.5f));
+        Advance(s, 0.1f);
+        // center hit -> combo 1: 100 + 150 headshot = 250
+        s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0f, 0f, -40f) });
+        s.Update(0.5f, Zero, 0f);
+        Assert.AreEqual(250, s.Score, $"center hit should be a headshot (100+150=250), got {s.Score}");
+        // respawn, then edge hit (aimed 0.1m off-center at the target distance: within 0.15 target radius, outside 0.05 perfect) -> combo 2: 100+25=125, no bonus
+        Advance(s, 0.5f);
+        int beforeEdge = s.Score;
+        s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0.1f * 40f / 1.5f, 0f, -40f) });
+        s.Update(0.5f, Zero, 0f);
+        Assert.AreEqual(beforeEdge + 125, s.Score, $"edge hit should be normal (no headshot bonus), got {s.Score} (expected {beforeEdge + 125})");
+    }
 }

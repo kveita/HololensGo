@@ -49,6 +49,9 @@ namespace HololensGo.Models
         public float DifficultyRampStartCombo { get; set; } = 3f;
         public float DifficultyRampFullCombo { get; set; } = 8f;
         public float DifficultyRampMaxMultiplier { get; set; } = 1.6f;
+        public bool PerfectThrowEnabled { get; set; }                  // opt-in headshot bonus (off by default)
+        public float PerfectThrowRadiusMeters { get; set; } = 0.05f;    // closest-approach radius for a perfect throw
+        public int PerfectThrowBonusPoints { get; set; } = 150;
 
         /// <summary>
         /// Makes the target available at a known world-space position.
@@ -139,7 +142,8 @@ namespace HololensGo.Models
                 {
                     potato.HasCollided = true;
                     potatoes.RemoveAt(i);
-                    RegisterHit(result);
+                    float closestApproach = DistancePointToSegment(TargetPosition, previousPosition, potato.Position);
+                    RegisterHit(result, closestApproach);
                     continue;
                 }
 
@@ -197,7 +201,16 @@ namespace HololensGo.Models
                 Sin(phase) * radius * 0.55f);
         }
 
-        private void RegisterHit(GameUpdateResult result)
+        private static float DistancePointToSegment(Vector3 point, Vector3 a, Vector3 b)
+        {
+            Vector3 ab = b - a;
+            float denom = Vector3.Dot(ab, ab);
+            if (denom <= 1e-8f) return Vector3.Distance(point, a);
+            float t = Math.Max(0f, Math.Min(1f, Vector3.Dot(point - a, ab) / denom));
+            return Vector3.Distance(point, a + ab * t);
+        }
+
+        private void RegisterHit(GameUpdateResult result, float closestApproach)
         {
             TargetVisible = false;
             targetRespawnRemaining = Math.Max(0.1f, TargetRespawnDelaySeconds);
@@ -209,6 +222,8 @@ namespace HololensGo.Models
             // so high combos stay rewarding as the drift ramp makes them harder.
             int comboBonus = Math.Min(Combo - 1, 8);
             Score += 100 + (comboBonus * 25);
+            if (PerfectThrowEnabled && closestApproach < PerfectThrowRadiusMeters)
+                Score += PerfectThrowBonusPoints; // perfect throw (headshot)
             result.TargetHit = true;
             result.ProjectilesRemoved++;
         }
