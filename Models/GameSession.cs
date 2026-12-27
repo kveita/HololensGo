@@ -43,6 +43,13 @@ namespace HololensGo.Models
         public float BounceRestitution { get; set; } = 0.45f;
         public float GroundFriction { get; set; } = 0.72f;
 
+        // Combo-scaled difficulty: once the combo passes DifficultyRampStartCombo the
+        // target drifts faster, reaching DifficultyRampMaxMultiplier at
+        // DifficultyRampFullCombo. Reset() clears the combo, so the ramp resets too.
+        public float DifficultyRampStartCombo { get; set; } = 3f;
+        public float DifficultyRampFullCombo { get; set; } = 8f;
+        public float DifficultyRampMaxMultiplier { get; set; } = 1.6f;
+
         /// <summary>
         /// Makes the target available at a known world-space position.
         /// </summary>
@@ -174,9 +181,16 @@ namespace HololensGo.Models
             targetMotionTime += elapsedSeconds;
             float radius = Math.Max(0f, TargetDriftRadiusMeters);
             float bobHeight = Math.Max(0f, TargetBobHeightMeters);
-            float angularSpeed = Math.Max(0f, TargetDriftRadiansPerSecond);
-            float phase = targetMotionTime * angularSpeed;
 
+            // Combo-scaled drift speed: ramp from base up to DifficultyRampMaxMultiplier
+            // as the combo rises from DifficultyRampStartCombo to DifficultyRampFullCombo.
+            float baseSpeed = Math.Max(0f, TargetDriftRadiansPerSecond);
+            float rampT = (Combo - DifficultyRampStartCombo + 1f) / Math.Max(1f, DifficultyRampFullCombo);
+            float clamped = Math.Max(0f, Math.Min(1f, rampT));
+            float multiplier = 1f + (Math.Max(1f, DifficultyRampMaxMultiplier) - 1f) * clamped;
+            float angularSpeed = baseSpeed * multiplier;
+
+            float phase = targetMotionTime * angularSpeed;
             TargetPosition = targetSpawnPosition + new Vector3(
                 Cos(phase) * radius,
                 Sin(phase * 2f) * bobHeight,

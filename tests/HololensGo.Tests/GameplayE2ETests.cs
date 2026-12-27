@@ -1,0 +1,297 @@
+using System;
+using System.Numerics;
+using HololensGo.Models;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace HololensGo.Tests;
+
+/// <summary>
+/// End-to-end gameplay tests that sequence real throws/hits/misses/respawns on the
+/// actual GameSession (the same logic the UWP app runs). Complements the single-rule
+/// unit tests in GameSessionTests/PotatoTests.
+/// </summary>
+[TestClass]
+public class GameplayE2ETests
+{
+    private static readonly Vector3 Zero = Vector3.Zero;
+
+    // ── helpers ──────────────────────────────────────────────────────────────
+
+    /// <summary>Advances the simulation by `seconds`, stepping below the 0.25s frame clamp.</summary>
+    private static void Advance(GameSession s, float seconds)
+    {
+        int steps = Math.Max(1, (int)Math.Ceiling(seconds / 0.2f));
+        for (int i = 0; i < steps; i++)
+        {
+            s.Update(Math.Min(0.2f, seconds - i * 0.2f), Zero, 0f);
+        }
+    }
+
+    private static GameSession MakeRampedSession(bool ramp)
+    {
+        return new GameSession
+        {
+            TargetRespawnDelaySeconds = 0.2f,
+            TargetDriftRadiusMeters = 0f,   // no drift during combo building (reliable hits)
+            TargetBobHeightMeters = 0f,
+            TargetDriftRadiansPerSecond = 1.0f,
+            DifficultyRampMaxMultiplier = ramp ? 1.6f : 1f, // control disables the ramp
+        };
+    }
+
+    /// <summary>Builds `hits` consecutive hits with direct throws (radius 0 → reliable).</summary>
+    private static void BuildCombo(GameSession s, int hits)
+    {
+        for (int i = 0; i < hits; i++)
+        {
+            s.SpawnTarget(new Vector3(0f, 0f, -0.1f));
+            s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0f, 0f, -2f) });
+            s.Update(0.6f, Zero, 0f); // throw + register hit + start respawn
+            s.Update(0.3f, Zero, 0f); // respawn
+        }
+        s.Update(0.5f, Zero, 0f); // ensure visible for measurement
+    }
+
+    /// <summary>Time-averaged drift speed (path length / seconds) over ~6s — phase-independent.</summary>
+    private static float MeasureSpeed(GameSession s, float seconds)
+    {
+        s.TargetDriftRadiusMeters = 0.2f;
+        s.TargetBobHeightMeters = 0f;
+        s.TargetDriftRadiansPerSecond = 1.0f;
+        Assert.IsTrue(s.TargetVisible, "target must be visible to measure drift");
+        float prevX = s.TargetPosition.X, prevY = s.TargetPosition.Y, prevZ = s.TargetPosition.Z;
+        double path = 0;
+        int steps = (int)(seconds / 0.05f);
+        for (int i = 0; i < steps; i++)
+        {
+            s.Update(0.05f, Zero, 0f);
+            var p = s.TargetPosition;
+            path += Math.Sqrt((p.X - prevX) * (p.X - prevX) + (p.Y - prevY) * (p.Y - prevY) + (p.Z - prevZ) * (p.Z - prevZ));
+            prevX = p.X; prevY = p.Y; prevZ = p.Z;
+        }
+        return (float)(path / seconds);
+    }
+
+    private static void HitOnce(GameSession s)
+    {
+        s.SpawnTarget(new Vector3(0f, 0f, -0.1f));
+        s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0f, 0f, -2f) });
+        s.Update(0.5f, Zero, 0f); // hit
+        s.Update(0.5f, Zero, 0f); // respawn
+    }
+
+    private static void MissOnce(GameSession s)
+    {
+        // A potato thrown far out of range (> 20 m) is removed as a miss on the next step.
+        s.TryThrow(new Potato { Position = new Vector3(30f, 0f, 0f), Velocity = Zero });
+        s.Update(0.1f, Zero, 0f);
+    }
+
+    // ── budget ───────────────────────────────────────────────────────────────
+
+    [TestMethod]
+    public void E2E_RapidThrowEnforcesBudgetThenFreesAfterExpiry()
+    {
+        var s = new GameSession();
+        for (int i = 0; i < 12; i++)
+        {
+            s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0f, 0f, -1f) });
+        }
+
+        Assert.AreEqual(10, s.Potatoes.Count, "budget should cap at 10 active potatoes");
+        Assert.IsFalse(s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0f, 0f, -1f) }));
+
+        Advance(s, 6f); // let active potatoes expire (lifetime 5s)
+        Assert.AreEqual(0, s.Potatoes.Count, "budget should free after expiry");
+        Assert.IsTrue(s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0f, 0f, -1f) }), "budget reusable after expiry");
+    }
+
+    // ── combo escalation + respawn + miss reset ───────────────────────────────
+
+    [TestMethod]
+    public void E2E_ComboEscalationRespawnThenMissResetStreak()
+    {
+        var s = new GameSession();
+        BuildCombo(s, 3);
+
+        Assert.AreEqual(3, s.Hits);
+        Assert.AreEqual(3, s.Combo);
+        Assert.AreEqual(3, s.BestCombo);
+        // combo1 +100, combo2 +125, combo3 +150
+        Assert.AreEqual(375, s.Score);
+
+        MissOnce(s);
+        Assert.AreEqual(1, s.Misses);
+        Assert.AreEqual(0, s.Combo, "a miss resets the combo streak");
+        Assert.AreEqual(375, s.Score, "score is not reduced by a miss");
+        Assert.AreEqual(3, s.BestCombo, "best combo is retained after a miss");
+    }
+
+    // ── bounce then hit (geometry forces a floor bounce before the target) ────
+
+    [TestMethod]
+    public void E2E_BouncingPotatoHitsFloorLevelTarget()
+    {
+        var s = new GameSession { BounceRestitution = 0.05f, GroundFriction = 0.95f };
+        s.SpawnTarget(new Vector3(0f, 0f, -1.5f));
+        // Drop from above with strong forward speed; low restitution settles it to the floor and it slides to the target.
+        s.TryThrow(new Potato { Position = new Vector3(0f, 1f, 0f), Velocity = new Vector3(0f, -6f, -8f) });
+        Advance(s, 3f);
+
+        Assert.AreEqual(1, s.Hits, "a bouncing potato should hit the floor-level target");
+        Assert.AreEqual(100, s.Score);
+        Assert.AreEqual(0, s.Potatoes.Count, "the potato is consumed on hit");
+    }
+
+    // ── hitting a target that is currently drifting (aimed at live position) ──
+
+    [TestMethod]
+    public void E2E_HitsDriftingTargetAtItsLivePosition()
+    {
+        var s = new GameSession { TargetDriftRadiusMeters = 0.2f, TargetBobHeightMeters = 0f, TargetDriftRadiansPerSecond = 1.0f };
+        s.SpawnTarget(new Vector3(0f, 0f, -1f));
+        s.Update(0.2f, Zero, 0f); // let it drift to a live position
+
+        Vector3 live = s.TargetPosition;
+        Assert.IsTrue((live - new Vector3(0f, 0f, -1f)).Length() > 0.01f, "target should have moved");
+
+        s.TryThrow(new Potato { Position = Zero, Velocity = (live - Zero) * 40f });
+        var result = s.Update(0.1f, Zero, 0f);
+
+        Assert.IsTrue(result.TargetHit, "a fast throw aimed at the live position should hit the drifting target");
+        Assert.AreEqual(1, s.Hits);
+    }
+
+    // ── determinism / frame-partition independence at the gameplay level ──────
+
+    [TestMethod]
+    public void E2E_GameplayIsDeterministicAcrossFramePartitions()
+    {
+        // Same 4-hit gameplay driven with big frames vs many small substeps.
+        var single = new GameSession { TargetRespawnDelaySeconds = 0.2f };
+        var small = new GameSession { TargetRespawnDelaySeconds = 0.2f };
+
+        BuildCombo(single, 4);
+
+        for (int i = 0; i < 4; i++)
+        {
+            small.SpawnTarget(new Vector3(0f, 0f, -0.1f));
+            small.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0f, 0f, -2f) });
+            small.Update(GameSession.SimulationStepSeconds * 3, Zero, 0f);
+            small.Update(GameSession.SimulationStepSeconds * 20, Zero, 0f);
+        }
+
+        Assert.AreEqual(single.Score, small.Score);
+        Assert.AreEqual(single.Hits, small.Hits);
+        Assert.AreEqual(single.Combo, small.Combo);
+        Assert.AreEqual(550, small.Score, "4 hits = 100+125+150+175");
+    }
+
+    // ── long mixed hit/miss stress with exact expected score ──────────────────
+
+    [TestMethod]
+    public void E2E_LongMixedStressMatchesExactScoreAndStaysFinite()
+    {
+        var s = new GameSession { TargetRespawnDelaySeconds = 0.2f };
+        int expectedScore = 0, expectedCombo = 0, expectedHits = 0, expectedMisses = 0, expectedBest = 0;
+
+        for (int i = 0; i < 120; i++)
+        {
+            if (i % 4 == 0)
+            {
+                MissOnce(s);
+                expectedMisses++;
+                expectedCombo = 0;
+            }
+            else
+            {
+                HitOnce(s);
+                expectedHits++;
+                expectedCombo++;
+                expectedBest = Math.Max(expectedBest, expectedCombo);
+                int bonus = Math.Min(expectedCombo - 1, 4);
+                expectedScore += 100 + bonus * 25;
+            }
+
+            Assert.AreEqual(expectedScore, s.Score, $"score diverged at step {i}");
+            Assert.AreEqual(expectedHits, s.Hits, $"hits diverged at step {i}");
+            Assert.AreEqual(expectedMisses, s.Misses, $"misses diverged at step {i}");
+            Assert.AreEqual(expectedCombo, s.Combo, $"combo diverged at step {i}");
+            Assert.AreEqual(expectedBest, s.BestCombo, $"best combo diverged at step {i}");
+            foreach (var p in s.Potatoes)
+            {
+                Assert.IsFalse(float.IsNaN(p.Position.X) || float.IsNaN(p.Position.Y) || float.IsNaN(p.Position.Z), "NaN position in stress");
+            }
+        }
+
+        Assert.IsTrue(s.ElapsedSeconds > 0f, "session should have advanced time");
+    }
+
+    // ── combo-scaled difficulty ramp (differential vs a no-ramp control) ──────
+
+    [TestMethod]
+    public void E2E_Ramp_DoesNotChangeBelowStartCombo()
+    {
+        var ramp = MakeRampedSession(true);
+        var control = MakeRampedSession(false);
+        BuildCombo(ramp, 2);   // combo 2 < start 3
+        BuildCombo(control, 2);
+
+        float a = MeasureSpeed(ramp, 6f);
+        float b = MeasureSpeed(control, 6f);
+        Assert.IsTrue(Math.Abs(a / b - 1.0) < 0.06, $"below start combo drift should be base (ramp={a:F2}, control={b:F2})");
+    }
+
+    [TestMethod]
+    public void E2E_Ramp_IncreasesDriftAtStartCombo()
+    {
+        var ramp = MakeRampedSession(true);
+        var control = MakeRampedSession(false);
+        BuildCombo(ramp, 3);   // combo 3 == start
+        BuildCombo(control, 3);
+
+        float a = MeasureSpeed(ramp, 6f);
+        float b = MeasureSpeed(control, 6f);
+        float ratio = a / b;
+        // multiplier at combo 3 = 1 + (1.6-1)*((3-3+1)/8) = 1.075
+        Assert.IsTrue(ratio > 1.03 && ratio < 1.13, $"ramp should increase drift at combo 3 (ratio={ratio:F3})");
+    }
+
+    [TestMethod]
+    public void E2E_Ramp_CapsAtMaxMultiplier()
+    {
+        var ramp12 = MakeRampedSession(true);
+        var ctl12 = MakeRampedSession(false);
+        BuildCombo(ramp12, 12);
+        BuildCombo(ctl12, 12);
+        float a12 = MeasureSpeed(ramp12, 6f);
+                float b12 = MeasureSpeed(ctl12, 6f);
+                Assert.AreEqual(12, ramp12.Combo);
+                Assert.AreEqual(12, ctl12.Combo);
+                Assert.IsTrue(a12 / b12 > 1.4 && a12 / b12 < 1.8, $"combo 12 should be ramped toward the ~1.6x cap (ratio={a12 / b12:F3})");
+
+                // combo 20 is also capped -> equals combo 12, not growing.
+                var ramp20 = MakeRampedSession(true);
+                BuildCombo(ramp20, 20);
+                Assert.AreEqual(20, ramp20.Combo);
+                float a20 = MeasureSpeed(ramp20, 6f);
+                Assert.IsTrue(Math.Abs(a20 / a12 - 1.0) < 0.08, $"combo 20 should equal capped combo 12 (a20/a12={a20 / a12:F3})");
+    }
+
+    [TestMethod]
+    public void E2E_Ramp_ResetsBaseOnReset()
+    {
+        var ramp = MakeRampedSession(true);
+        var control = MakeRampedSession(false);
+        BuildCombo(ramp, 8);
+        BuildCombo(control, 8);
+        float ramped = MeasureSpeed(ramp, 6f);
+        float baseCtl = MeasureSpeed(control, 6f);
+        Assert.IsTrue(ramped > baseCtl * 1.2, "ramped session should be faster before reset");
+
+        ramp.Reset();
+        ramp.SpawnTarget(new Vector3(0f, 0f, -0.1f)); // Reset hides the target; respawn before measuring
+        float afterReset = MeasureSpeed(ramp, 6f);
+        Assert.IsTrue(Math.Abs(afterReset / baseCtl - 1.0) < 0.06, "after Reset the ramp should be back to base");
+    }
+}
