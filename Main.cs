@@ -51,7 +51,8 @@ namespace HololensGo
         {
             TargetDriftRadiusMeters = 0.18f,
             TargetBobHeightMeters = 0.06f,
-            TargetDriftRadiansPerSecond = 1.05f
+            TargetDriftRadiansPerSecond = 1.05f,
+            PerfectThrowEnabled = true // perfect-throw (headshot) bonus active in the app
         };
         private SpatialInputHandler spatialInputHandler;
         private SpatialPointerPose latestHeadPose;
