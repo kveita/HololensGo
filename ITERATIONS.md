@@ -114,6 +114,7 @@ This register documents focused development and validation cycles completed in t
 | 108 | Correct HUD billboard basis | Kept the score readout facing the viewer and readable without mirrored text or back-face culling. |
 | 109 | Combo-scaled difficulty ramp | Target drift speed ramps above combo 3, capped at 1.6x by combo 8, resets on Reset; below combo 3 behavior unchanged. | 4-part differential e2e (below/at/cap/reset) pass |
 | 110 | Gameplay e2e suite | Added GameplayE2ETests (budget, combo/respawn/miss, bounce, drifting target, determinism, 120-step stress, ramp x4) + app lifecycle e2e (e2e-holodeploy.ps1) | 35/35 logic tests pass; app lifecycle e2e PASS on emulator (PID 3436, stable 25s) |
+| 111 | Deploy ramped build via CI fork + sideload | turbolego/HololensGo is read-only; built signed appx via kveita/HololensGo fork CI (dotnet-desktop, commit 9e2907c), sideloaded fresh CI cert (TrustedPeople+Root) to guest, replaced HololensDeploy appx (SHA 027d6e51), e2e PASS (PID 4728, stable 25s) | ramped build running on emulator; logic e2e 35/35 |
 
 > Cycles 81–100 summarize updates from a 100-step deterministic stability test. The complete loop is executable in `GameSessionTests`; it checks elapsed-time accounting and finite projectile coordinates.
 
