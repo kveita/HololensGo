@@ -112,6 +112,8 @@ This register documents focused development and validation cycles completed in t
 | 106 | Release temporary decode resources | Disposed each decoded `SoftwareBitmap` and in-memory stream immediately after copying texture pixels. |
 | 107 | Show score and combo in-world | Added a world-locked stereo HUD using the existing text shaders and a procedural glyph atlas, with no added runtime dependency. |
 | 108 | Correct HUD billboard basis | Kept the score readout facing the viewer and readable without mirrored text or back-face culling. |
+| 109 | Combo-scaled difficulty ramp | Target drift speed ramps above combo 3, capped at 1.6x by combo 8, resets on Reset; below combo 3 behavior unchanged. | 4-part differential e2e (below/at/cap/reset) pass |
+| 110 | Gameplay e2e suite | Added GameplayE2ETests (budget, combo/respawn/miss, bounce, drifting target, determinism, 120-step stress, ramp x4) + app lifecycle e2e (e2e-holodeploy.ps1) | 35/35 logic tests pass; app lifecycle e2e PASS on emulator (PID 3436, stable 25s) |
 
 > Cycles 81–100 summarize updates from a 100-step deterministic stability test. The complete loop is executable in `GameSessionTests`; it checks elapsed-time accounting and finite projectile coordinates.
 
