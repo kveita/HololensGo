@@ -205,8 +205,9 @@ namespace HololensGo.Models
             Combo++;
             BestCombo = Math.Max(BestCombo, Combo);
 
-            // Consecutive throws increase the reward, capped to keep the score readable.
-            int comboBonus = Math.Min(Combo - 1, 4);
+            // Consecutive throws increase the reward, scaling up to combo 10 (bonus cap 8)
+            // so high combos stay rewarding as the drift ramp makes them harder.
+            int comboBonus = Math.Min(Combo - 1, 8);
             Score += 100 + (comboBonus * 25);
             result.TargetHit = true;
             result.ProjectilesRemoved++;

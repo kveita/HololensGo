@@ -209,7 +209,7 @@ public class GameplayE2ETests
                 expectedHits++;
                 expectedCombo++;
                 expectedBest = Math.Max(expectedBest, expectedCombo);
-                int bonus = Math.Min(expectedCombo - 1, 4);
+                int bonus = Math.Min(expectedCombo - 1, 8);
                 expectedScore += 100 + bonus * 25;
             }
 
@@ -293,5 +293,26 @@ public class GameplayE2ETests
         ramp.SpawnTarget(new Vector3(0f, 0f, -0.1f)); // Reset hides the target; respawn before measuring
         float afterReset = MeasureSpeed(ramp, 6f);
         Assert.IsTrue(Math.Abs(afterReset / baseCtl - 1.0) < 0.06, "after Reset the ramp should be back to base");
+    }
+
+    [TestMethod]
+    public void E2E_ComboRewardScalesThenCapsAt8()
+    {
+        int Sum(int n)
+        {
+            int total = 0;
+            for (int i = 1; i <= n; i++) total += 100 + Math.Min(i - 1, 8) * 25;
+            return total;
+        }
+        var s10 = new GameSession { TargetRespawnDelaySeconds = 0.2f };
+        BuildCombo(s10, 10);
+        var s11 = new GameSession { TargetRespawnDelaySeconds = 0.2f };
+        BuildCombo(s11, 11);
+        Assert.AreEqual(10, s10.Hits);
+        Assert.AreEqual(11, s11.Hits);
+        Assert.AreEqual(Sum(10), s10.Score, "score should follow the scaled formula through combo 10");
+        Assert.AreEqual(Sum(11), s11.Score, "score should follow the scaled formula through combo 11");
+        Assert.AreEqual(300, s11.Score - s10.Score, "the 11th hit should be capped at 300 (bonus 8)");
+        Assert.AreEqual(300, 100 + Math.Min(11 - 1, 8) * 25, "combo 11 marginal is capped at 300");
     }
 }
