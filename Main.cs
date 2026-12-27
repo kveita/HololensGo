@@ -492,7 +492,7 @@ namespace HololensGo
                                 client.Send(respBytes, 0, respBytes.Length, SocketFlags.None);
                             }
                             catch { }
-                            finally { try { client.Close(); } catch { } }
+                            finally { try { client.Dispose(); } catch { } }
                         }
                     }
                     catch { }
