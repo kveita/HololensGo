@@ -30,7 +30,7 @@ namespace HololensGo.Common
             listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, port));
             listener.Listen(64);
-            IPEndPoint localEndPoint = listener.LocalEndPoint as IPEndPoint;
+            var localEndPoint = listener.LocalEndPoint as IPEndPoint;
             if (localEndPoint == null) throw new InvalidOperationException("Listener is not bound to an IP end point.");
             this.port = localEndPoint.Port;
             Task.Run(AcceptLoop);
@@ -79,8 +79,20 @@ namespace HololensGo.Common
                 var buffer = new byte[1024];
                 int received = 0;
                 bool headersComplete = false;
+
+                // Total header deadline: ReceiveTimeout only bounds one Receive call, so a
+                // slow-drip client must not be able to hold the handler for the full
+                // buffer size by trickling one byte per interval.
+                int deadline = Environment.TickCount + ClientTimeoutMs;
                 while (received < buffer.Length)
                 {
+                    int remaining = deadline - Environment.TickCount;
+                    if (remaining <= 0)
+                    {
+                        break;
+                    }
+
+                    client.ReceiveTimeout = remaining;
                     int read = client.Receive(buffer, received, buffer.Length - received, SocketFlags.None);
                     if (read <= 0)
                     {

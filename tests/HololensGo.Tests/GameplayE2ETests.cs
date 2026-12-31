@@ -554,4 +554,33 @@ public class GameplayE2ETests
 
         Assert.AreEqual(0, errors.Count, string.Join("; ", errors));
     }
+
+    [TestMethod]
+    public void E2E_PerfectThrowFastBouncedSegmentClosestApproach()
+    {
+        // A 20 m/s throw from z=0.4 arcs down, bounces off the floor, and rebounds
+        // through a centered target at (0, 0.5, -2). The closest approach is inside
+        // the perfect-throw radius at an interior point of a post-bounce substep, so
+        // an endpoint-only continuation misses it (score 100) while the segment-based
+        // continuation scores 250.
+        var s = new GameSession
+        {
+            TargetRespawnDelaySeconds = 0.2f,
+            PerfectThrowEnabled = true,
+            PerfectThrowRadiusMeters = 0.05f,
+            PerfectThrowBonusPoints = 150,
+            TargetDriftRadiusMeters = 0f,
+            TargetBobHeightMeters = 0f,
+            TargetDriftRadiansPerSecond = 0f,
+            GroundFriction = 0.72f,
+            BounceRestitution = 0.45f,
+        };
+        s.SpawnTarget(new Vector3(0f, 0.5f, -2f));
+        s.TryThrow(new Potato { Position = new Vector3(0f, 0f, 0.4f), Velocity = new Vector3(0f, -10f, -20f) });
+
+        Advance(s, 3f);
+
+        Assert.AreEqual(1, s.Hits, "fast bounced throw should hit the centered target");
+        Assert.AreEqual(250, s.Score, $"fast bounced throw should get the headshot bonus (segment closest approach), got {s.Score}");
+    }
 }

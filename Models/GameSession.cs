@@ -266,22 +266,26 @@ namespace HololensGo.Models
             };
 
             float min = Vector3.Distance(probe.Position, targetPosition);
-            float previousDistance = min;
+            float previousSegmentMin = min;
             float increasingTime = 0f;
             const float horizonSeconds = 1f;
             float elapsed = 0f;
 
             while (elapsed < horizonSeconds && !probe.HasExpired)
             {
+                Vector3 before = probe.Position;
                 probe.Tick(SimulationStepSeconds);
-                BounceOffFloor(probe, floorHeight);
 
-                float distance = Vector3.Distance(probe.Position, targetPosition);
-                if (distance < min)
+                // Measure the whole substep segment before the floor bounce, matching the
+                // main collision check: a fast throw can pass through the perfect-throw
+                // radius between ticks and the endpoint alone would miss it.
+                float segmentMin = DistancePointToSegment(targetPosition, before, probe.Position);
+                if (segmentMin < min)
                 {
-                    min = distance;
+                    min = segmentMin;
                 }
-                if (distance > previousDistance + 1e-6f)
+
+                if (segmentMin > previousSegmentMin + 1e-6f)
                 {
                     increasingTime += SimulationStepSeconds;
                 }
@@ -289,7 +293,16 @@ namespace HololensGo.Models
                 {
                     increasingTime = 0f;
                 }
-                previousDistance = distance;
+                previousSegmentMin = segmentMin;
+
+                BounceOffFloor(probe, floorHeight);
+
+                float distance = Vector3.Distance(probe.Position, targetPosition);
+                if (distance < min)
+                {
+                    min = distance;
+                }
+
                 elapsed += SimulationStepSeconds;
 
                 if (increasingTime > 0.4f)

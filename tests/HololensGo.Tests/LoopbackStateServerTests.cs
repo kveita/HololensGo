@@ -51,8 +51,10 @@ public class LoopbackStateServerTests
         Thread.Sleep(300);
 
         // A serial server with a blocking Receive would still be stuck on the idle
-        // client here; the next request must be served immediately.
-        string resp = Fetch(server.Port, GetRequest, 3000);
+        // client here; the next request must be served immediately. The 1000 ms
+        // deadline is shorter than the idle client's remaining ~1700 ms receive
+        // window, so a serial server would fail this fetch instead of passing.
+        string resp = Fetch(server.Port, GetRequest, 1000);
         StringAssert.Contains(resp, "200 OK");
         StringAssert.Contains(resp, StateLine);
     }
