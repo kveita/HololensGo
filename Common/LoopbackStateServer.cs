@@ -30,7 +30,9 @@ namespace HololensGo.Common
             listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, port));
             listener.Listen(64);
-            this.port = ((IPEndPoint)listener.LocalEndPoint!).Port;
+            IPEndPoint localEndPoint = listener.LocalEndPoint as IPEndPoint;
+            if (localEndPoint == null) throw new InvalidOperationException("Listener is not bound to an IP end point.");
+            this.port = localEndPoint.Port;
             Task.Run(AcceptLoop);
         }
 
@@ -119,7 +121,7 @@ namespace HololensGo.Common
         public void Dispose()
         {
             try { cts.Cancel(); } catch { }
-            try { listener.Close(); } catch { }
+            try { listener.Dispose(); } catch { }
             try { cts.Dispose(); } catch { }
         }
     }
