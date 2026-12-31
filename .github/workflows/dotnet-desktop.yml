@@ -39,22 +39,10 @@ jobs:
             --quiet --norestart --force
           if ($LASTEXITCODE -notin @(0, 3010)) { exit $LASTEXITCODE }
 
-      # Generate a throw-away self-signed cert for this run.
-      # The password "ci" overrides the <PackageCertificatePassword> in the .csproj.
-      - name: Create signing certificate
+      # Use the committed HololensGo_TemporaryKey.pfx (CN=HoloLensHello) for this test build.
+      - name: Use committed signing certificate
         shell: powershell
-        run: |
-          $cert = New-SelfSignedCertificate `
-            -Type Custom `
-            -Subject "CN=BB1A7F2A-A87C-44C8-8C14-84C6486E7E75" `
-            -KeyUsage DigitalSignature `
-            -FriendlyName "HololensGo" `
-            -CertStoreLocation "Cert:\CurrentUser\My" `
-            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3","2.5.29.19={text}")
-          $pwd = ConvertTo-SecureString -String "ci" -Force -AsPlainText
-          Export-PfxCertificate -Cert $cert `
-            -FilePath "${{ github.workspace }}\HololensGo_TemporaryKey.pfx" `
-            -Password $pwd
+        run: Write-Output 'Using committed HololensGo_TemporaryKey.pfx'
 
       - name: Build and package Release x86
         run: >
