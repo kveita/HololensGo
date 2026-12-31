@@ -72,6 +72,43 @@ public class GameplayE2ETests
         return (float)(path / seconds);
     }
 
+    /// <summary>
+    /// Peak drift speed over a window (the elliptical path's peak is radius * angular
+    /// speed), used so the ramped/base ratio is the multiplier itself.
+    /// </summary>
+    private static float MeasureMaxSpeed(GameSession s, float seconds)
+    {
+        s.TargetDriftRadiusMeters = 0.2f;
+        s.TargetBobHeightMeters = 0f;
+        s.TargetDriftRadiansPerSecond = 1.0f;
+        for (int i = 0; i < 25; i++) s.Update(0.02f, Zero, 0f); // settle past the spawn placement jump
+
+        float prevX = s.TargetPosition.X, prevY = s.TargetPosition.Y, prevZ = s.TargetPosition.Z;
+        float max = 0f;
+        int steps = (int)(seconds / 0.01f);
+        for (int i = 0; i < steps; i++)
+        {
+            s.Update(0.01f, Zero, 0f);
+            var p = s.TargetPosition;
+            float d = MathF.Sqrt((p.X - prevX) * (p.X - prevX) + (p.Y - prevY) * (p.Y - prevY) + (p.Z - prevZ) * (p.Z - prevZ));
+            max = Math.Max(max, d / 0.01f);
+            prevX = p.X; prevY = p.Y; prevZ = p.Z;
+        }
+        return max;
+    }
+
+    /// <summary>
+    /// Drift-speed ratio between a ramped and a base session measured from a common
+    /// phase (both targets respawned) over a long window, so the elliptical path's
+    /// phase offset cancels and the ratio is the multiplier itself.
+    /// </summary>
+    private static float MeasureMultiplier(GameSession ramp, GameSession control)
+    {
+        ramp.SpawnTarget(new Vector3(0f, 0f, -0.1f));
+        control.SpawnTarget(new Vector3(0f, 0f, -0.1f));
+        return MeasureMaxSpeed(ramp, 10f) / MeasureMaxSpeed(control, 10f);
+    }
+
     private static void HitOnce(GameSession s)
     {
         s.SpawnTarget(new Vector3(0f, 0f, -0.1f));
@@ -243,18 +280,23 @@ public class GameplayE2ETests
     }
 
     [TestMethod]
-    public void E2E_Ramp_IncreasesDriftAtStartCombo()
+    public void E2E_Ramp_StartComboIsBaseAndFullComboIsMax()
     {
-        var ramp = MakeRampedSession(true);
-        var control = MakeRampedSession(false);
-        BuildCombo(ramp, 3);   // combo 3 == start
-        BuildCombo(control, 3);
+        // Combo == DifficultyRampStartCombo must be base speed; combo ==
+        // DifficultyRampFullCombo must be exactly the max multiplier. The old
+        // (Combo - Start + 1) / Full formula was off by one bin and only reached
+        // the cap after FullCombo, so this pins both boundaries.
+        foreach (int combo in new[] { 3, 4, 8 })
+        {
+            var ramp = MakeRampedSession(true);
+            var control = MakeRampedSession(false);
+            BuildCombo(ramp, combo);
+            BuildCombo(control, combo);
 
-        float a = MeasureSpeed(ramp, 6f);
-        float b = MeasureSpeed(control, 6f);
-        float ratio = a / b;
-        // multiplier at combo 3 = 1 + (1.6-1)*((3-3+1)/8) = 1.075
-        Assert.IsTrue(ratio > 1.03 && ratio < 1.13, $"ramp should increase drift at combo 3 (ratio={ratio:F3})");
+            float ratio = MeasureMultiplier(ramp, control);
+            float expected = combo >= 8 ? 1.6f : combo <= 3 ? 1.0f : 1f + 0.6f * (combo - 3) / 5f;
+            Assert.AreEqual(expected, ratio, 0.05, $"combo {combo} multiplier should be {expected:F2} (got {ratio:F3}, rampCombo={ramp.Combo}, ctlCombo={control.Combo})");
+        }
     }
 
     [TestMethod]
@@ -389,5 +431,127 @@ public class GameplayE2ETests
         s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0.1f * 40f / 1.5f, 0f, -40f) });
         s.Update(0.5f, Zero, 0f);
         Assert.AreEqual(beforeEdge + 125, s.Score, $"edge hit should be normal (no headshot bonus), got {s.Score} (expected {beforeEdge + 125})");
+    }
+
+    // ── perfect throw: closest approach over the whole flight ────────────────
+
+    [TestMethod]
+    public void E2E_PerfectThrowUsesClosestApproachAcrossFlight()
+    {
+        // Slow, floor-level throw into a centered target: the first touch is at the near
+        // edge, but the trajectory passes through the centre. The bonus must use that
+        // closest approach, not the collision substep (the old code scored a plain 100).
+        var s = new GameSession
+        {
+            TargetRespawnDelaySeconds = 0.2f,
+            PerfectThrowEnabled = true,
+            PerfectThrowRadiusMeters = 0.05f,
+            PerfectThrowBonusPoints = 150,
+            TargetDriftRadiusMeters = 0f,
+            TargetBobHeightMeters = 0f,
+            TargetDriftRadiansPerSecond = 0f,
+            GroundFriction = 1f,
+            BounceRestitution = 0f,
+        };
+        s.SpawnTarget(new Vector3(0f, 0f, -1.5f));
+        s.TryThrow(new Potato { Position = Vector3.Zero, Velocity = new Vector3(0f, 0f, -2f) });
+
+        Advance(s, 2f);
+
+        Assert.AreEqual(1, s.Hits, "slow throw should hit the centered target");
+        Assert.AreEqual(250, s.Score, $"slow throw should get the headshot bonus (closest approach through target), got {s.Score}");
+        Assert.IsTrue(s.Potatoes.Count == 0, "the potato is consumed on hit");
+    }
+
+    // ── target phase continuity across combo-multiplier changes ──────────────
+
+    [TestMethod]
+    public void E2E_TargetPhaseContinuousWhenComboMultiplierChanges()
+    {
+        // A miss resets the combo and therefore the drift multiplier. The target must
+        // continue from its current phase instead of being re-phased from the accumulated
+        // motion time (which teleported it in the old implementation).
+        var s = new GameSession
+        {
+            TargetRespawnDelaySeconds = 0.2f,
+            TargetDriftRadiusMeters = 0f, // build the combo without drift (reliable direct throws)
+            TargetBobHeightMeters = 0f,
+            TargetDriftRadiansPerSecond = 1.0f,
+        };
+        BuildCombo(s, 8); // combo 8 -> max multiplier
+        s.TargetDriftRadiusMeters = 0.5f;
+        Advance(s, 2f); // accumulate phase at the max multiplier
+
+        Vector3 before = s.TargetPosition;
+        MissOnce(s); // resets combo to 0 in this update; multiplier drops to 1
+        Vector3 afterMiss = s.TargetPosition;
+
+        // One substep of motion at the new (slower) multiplier must not teleport the target.
+        float maxStepDelta = 0.5f * 1.0f * 0.05f * 1.6f + 0.05f; // radius-based bound plus slack
+        Assert.IsTrue(Vector3.Distance(before, afterMiss) < maxStepDelta,
+            $"target teleported when the combo multiplier changed (delta={Vector3.Distance(before, afterMiss):F3}, bound={maxStepDelta:F3})");
+    }
+
+    // ── /state snapshot consistency under concurrent updates ─────────────────
+
+    [TestMethod]
+    public void E2E_SnapshotIsAtomicUnderConcurrentUpdates()
+    {
+        var s = new GameSession
+        {
+            TargetRespawnDelaySeconds = 0.2f,
+            PerfectThrowEnabled = false,
+        };
+        s.SpawnTarget(new Vector3(0f, 0f, -0.1f));
+
+        var errors = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var started = new ManualResetEventSlim(false);
+        var finished = new ManualResetEventSlim(false);
+
+        Thread snapper = new Thread(() =>
+        {
+            started.Wait();
+            int n = 0;
+            while (true)
+            {
+                GameStateSnapshot snap = s.CreateSnapshot();
+                // Every hit adds at least 100 points, so Score >= 100*Hits; a snapshot that
+                // mixes a pre-hit Score with a post-hit Hits would violate this.
+                if (snap.Score < snap.Hits * 100)
+                    errors.Add($"mixed snapshot: Score={snap.Score} Hits={snap.Hits}");
+                if (snap.Combo > snap.Hits)
+                    errors.Add($"inconsistent combo: Combo={snap.Combo} Hits={snap.Hits}");
+                if (snap.BestCombo > snap.Hits)
+                    errors.Add($"inconsistent best: BestCombo={snap.BestCombo} Hits={snap.Hits}");
+                if (Interlocked.Increment(ref n) > 300000 || finished.IsSet)
+                {
+                    break;
+                }
+            }
+        });
+        snapper.Start();
+        started.Set();
+
+        var random = new Random(1234);
+        for (int i = 0; i < 400; i++)
+        {
+            if (random.Next(2) == 0)
+            {
+                s.SpawnTarget(new Vector3(0f, 0f, -0.1f));
+                s.TryThrow(new Potato { Position = Zero, Velocity = new Vector3(0f, 0f, -2f) });
+                s.Update(0.6f, Zero, 0f);
+                s.Update(0.3f, Zero, 0f);
+            }
+            else
+            {
+                s.TryThrow(new Potato { Position = new Vector3(30f, 0f, 0f), Velocity = Zero });
+                s.Update(0.1f, Zero, 0f);
+            }
+            Thread.Sleep(1);
+        }
+        finished.Set();
+        snapper.Join();
+
+        Assert.AreEqual(0, errors.Count, string.Join("; ", errors));
     }
 }

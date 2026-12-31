@@ -45,18 +45,6 @@ _ = Task.Run(() =>
     }
 });
 
-// deterministic perfect-throw (headshot) demo at startup: disable drift, headshot (center) + edge (0.1m off)
-s.TargetDriftRadiusMeters = 0f;
-s.TargetDriftRadiansPerSecond = 0f;
-s.SpawnTarget(new Vector3(0f, 0f, -1.5f));
-s.TryThrow(new Potato { Position = new Vector3(0f, 1.6f, 0f), Velocity = new Vector3(0f, 0f, -40f) });
-s.Update(0.5f, Vector3.Zero, 0f);   // headshot hit (combo 1: 100+150=250) + respawn start
-s.Update(0.5f, Vector3.Zero, 0f);   // respawn
-s.TryThrow(new Potato { Position = new Vector3(0f, 1.6f, 0f), Velocity = new Vector3(0.1f * 40f / 1.5f, 0f, -40f) });
-s.Update(0.5f, Vector3.Zero, 0f);   // edge hit (combo 2: 100+25=125, no bonus) + respawn
-s.TargetDriftRadiusMeters = 0.2f;
-s.TargetDriftRadiansPerSecond = 1.0f;
-
 var dt = 0.05f;
 var sw = System.Diagnostics.Stopwatch.StartNew();
 Console.WriteLine("AutoplayHarness: serving http://localhost:8099/state");
@@ -82,8 +70,9 @@ while (sw.Elapsed.TotalSeconds < 90)
 }
 static string StateLine(GameSession s)
 {
-    var t = s.TargetPosition;
-    return $"Score={s.Score};Combo={s.Combo};Hits={s.Hits};Misses={s.Misses};BestCombo={s.BestCombo};TargetVisible={(s.TargetVisible ? 1 : 0)};Potatoes={s.Potatoes.Count};Elapsed={s.ElapsedSeconds:F2};TargetX={t.X:F3};TargetY={t.Y:F3};TargetZ={t.Z:F3}";
+    // Snapshot under the session gate so the HTTP thread never mixes values from
+    // different simulation steps with the main thread's mutations.
+    return GameSession.FormatStateLine(s.CreateSnapshot());
 }
 
 static string HeadshotLine()

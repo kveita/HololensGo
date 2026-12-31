@@ -14,8 +14,6 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Threading.Tasks;
 using System.IO;
-using System.Net;
-using System.Net.Sockets;
 using System.Threading;
 using Windows.Foundation;
 using Windows.Gaming.Input;
@@ -112,13 +110,20 @@ namespace HololensGo
         private float runElapsed = 0f;
         private float exportTimer = 0f;
         private float lastAutoThrowTime = -1f;
-        private bool autoPlayActive = false;
         private const float AutoPlayDelaySeconds = 4f;
         private const float AutoPlayThrowInterval = 0.4f;
+        // Autoplay is an e2e/hands-free driver, never default gameplay: it is off in every
+        // normal build and only on when the build opts in explicitly (e.g. the app e2e passes
+        // -p:DefineConstants=HOLOLENSGO_E2E_AUTOPLAY). The desktop harness drives its own
+        // session and is unaffected.
+#if HOLOLENSGO_E2E_AUTOPLAY
+        private const bool AutoPlayEnabled = true;
+#else
+        private const bool AutoPlayEnabled = false;
+#endif
         private const float StateExportInterval = 0.5f;
         private const string StateFileName = "hololensgo_state.txt";
-        private Socket stateListener;
-        private CancellationTokenSource stateCts;
+        private LoopbackStateServer stateServer;
         private bool stateServerStarted = false;
         private const int StatePort = 8099;
 
@@ -175,6 +180,11 @@ namespace HololensGo
 
         public void Dispose()
         {
+            // Stop the loopback state server: cancel the accept loop and close the
+            // listener to unblock Accept (per-client tasks have their own 2 s I/O caps).
+            stateServer?.Dispose();
+            stateServer = null;
+
             Gamepad.GamepadAdded -= this.OnGamepadAdded;
             Gamepad.GamepadRemoved -= this.OnGamepadRemoved;
 
@@ -335,13 +345,11 @@ namespace HololensGo
                         mickeyRenderer.Update(dt);
                     }
 
-                    // Autoplay driver (e2e): once the target is up, throw at the live target.
-                    if (gameSession.TargetVisible && latestHeadPose != null &&
-                        runElapsed >= SECONDS_BEFORE_SPAWN + AutoPlayDelaySeconds)
-                    {
-                        autoPlayActive = true;
-                    }
-                    if (autoPlayActive && gameSession.TargetVisible && latestHeadPose != null &&
+                    // Autoplay driver (e2e only, opt-in via HOLOLENSGO_E2E_AUTOPLAY): once the target is
+                    // up, throw at the live target. Disabled in normal gameplay so the score
+                    // reflects the player's throws only.
+                    if (AutoPlayEnabled && gameSession.TargetVisible && latestHeadPose != null &&
+                        runElapsed >= SECONDS_BEFORE_SPAWN + AutoPlayDelaySeconds &&
                         runElapsed - lastAutoThrowTime >= AutoPlayThrowInterval &&
                         gameSession.Potatoes.Count < GameSession.MaxActivePotatoes)
                     {
@@ -435,16 +443,12 @@ namespace HololensGo
         }
 
         /// <summary>
-        /// Returns the current GameSession state as a single line (for file export and HTTP readout).
+        /// Returns the current session state as a single line. Reads a locked snapshot so a
+        /// /state client can never see Score from one step and Hits/Combo from another.
         /// </summary>
         string GetStateLine()
         {
-            var t = gameSession.TargetPosition;
-            return string.Format(
-                "Score={0};Combo={1};Hits={2};Misses={3};BestCombo={4};TargetVisible={5};Potatoes={6};Elapsed={7:F2};TargetX={8:F3};TargetY={9:F3};TargetZ={10:F3}",
-                gameSession.Score, gameSession.Combo, gameSession.Hits, gameSession.Misses, gameSession.BestCombo,
-                gameSession.TargetVisible ? 1 : 0, gameSession.Potatoes.Count, gameSession.ElapsedSeconds,
-                t.X, t.Y, t.Z);
+            return GameSession.FormatStateLine(gameSession.CreateSnapshot());
         }
 
         /// <summary>
@@ -465,39 +469,14 @@ namespace HololensGo
         }
 
         /// <summary>
-        /// Starts a tiny loopback HTTP server on localhost:<StatePort> serving /state, so the
-        /// host/QGA can read the live state without touching the UWP sandbox.
+        /// Starts the loopback state server on localhost:<StatePort> (see
+        /// LoopbackStateServer for per-client concurrency and I/O timeouts).
         /// </summary>
         void StartStateServer()
         {
             try
             {
-                stateCts = new CancellationTokenSource();
-                stateListener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                stateListener.Bind(new IPEndPoint(IPAddress.Loopback, StatePort));
-                stateListener.Listen(16);
-                Task.Run(() =>
-                {
-                    try
-                    {
-                        while (!stateCts.IsCancellationRequested)
-                        {
-                            Socket client = stateListener.Accept();
-                            try
-                            {
-                                byte[] buf = new byte[256];
-                                int read = client.Receive(buf, 0, buf.Length, SocketFlags.None);
-                                string body = GetStateLine();
-                                string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " + body.Length + "\r\n\r\n" + body;
-                                byte[] respBytes = System.Text.Encoding.ASCII.GetBytes(resp);
-                                client.Send(respBytes, 0, respBytes.Length, SocketFlags.None);
-                            }
-                            catch { }
-                            finally { try { client.Dispose(); } catch { } }
-                        }
-                    }
-                    catch { }
-                });
+                stateServer = new LoopbackStateServer(StatePort, GetStateLine);
             }
             catch (Exception ex)
             {
