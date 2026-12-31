@@ -13,10 +13,13 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading.Tasks;
+using System.IO;
+using System.Threading;
 using Windows.Foundation;
 using Windows.Gaming.Input;
 using Windows.Graphics.DirectX.Direct3D11;
 using Windows.Graphics.Holographic;
+using Windows.Storage;
 using Windows.Perception.Spatial;
 using Windows.UI.Input.Spatial;
 
@@ -46,7 +49,8 @@ namespace HololensGo
         {
             TargetDriftRadiusMeters = 0.18f,
             TargetBobHeightMeters = 0.06f,
-            TargetDriftRadiansPerSecond = 1.05f
+            TargetDriftRadiansPerSecond = 1.05f,
+            PerfectThrowEnabled = true // perfect-throw (headshot) bonus active in the app
         };
         private SpatialInputHandler spatialInputHandler;
         private SpatialPointerPose latestHeadPose;
@@ -102,6 +106,27 @@ namespace HololensGo
         private float trackingFallbackTimer = 0f;
         private const float TRACKING_FALLBACK_SECONDS = 5.0f;
 
+        // Autoplay driver + state exporter for app-level e2e (drive throws, read score).
+        private float runElapsed = 0f;
+        private float exportTimer = 0f;
+        private float lastAutoThrowTime = -1f;
+        private const float AutoPlayDelaySeconds = 4f;
+        private const float AutoPlayThrowInterval = 0.4f;
+        // Autoplay is an e2e/hands-free driver, never default gameplay: it is off in every
+        // normal build and only on when the build opts in explicitly (e.g. the app e2e passes
+        // -p:DefineConstants=HOLOLENSGO_E2E_AUTOPLAY). The desktop harness drives its own
+        // session and is unaffected.
+#if HOLOLENSGO_E2E_AUTOPLAY
+        private const bool AutoPlayEnabled = true;
+#else
+        private const bool AutoPlayEnabled = false;
+#endif
+        private const float StateExportInterval = 0.5f;
+        private const string StateFileName = "hololensgo_state.txt";
+        private LoopbackStateServer stateServer;
+        private bool stateServerStarted = false;
+        private const int StatePort = 8099;
+
         public HololensGoMain(DeviceResources deviceResources)
         {
             this.deviceResources = deviceResources;
@@ -155,6 +180,11 @@ namespace HololensGo
 
         public void Dispose()
         {
+            // Stop the loopback state server: cancel the accept loop and close the
+            // listener to unblock Accept (per-client tasks have their own 2 s I/O caps).
+            stateServer?.Dispose();
+            stateServer = null;
+
             Gamepad.GamepadAdded -= this.OnGamepadAdded;
             Gamepad.GamepadRemoved -= this.OnGamepadRemoved;
 
@@ -280,6 +310,9 @@ namespace HololensGo
                 }
 
                 float dt = (float)timer.ElapsedSeconds;
+                runElapsed += dt;
+                exportTimer += dt;
+                if (!stateServerStarted) { stateServerStarted = true; StartStateServer(); }
                 if (spatialTrackingActive)
                 {
                     // GameSession uses fixed substeps, swept collisions, a projectile budget,
@@ -310,6 +343,23 @@ namespace HololensGo
 
                         mickeyRenderer.IsVisible = gameSession.TargetVisible;
                         mickeyRenderer.Update(dt);
+                    }
+
+                    // Autoplay driver (e2e only, opt-in via HOLOLENSGO_E2E_AUTOPLAY): once the target is
+                    // up, throw at the live target. Disabled in normal gameplay so the score
+                    // reflects the player's throws only.
+                    if (AutoPlayEnabled && gameSession.TargetVisible && latestHeadPose != null &&
+                        runElapsed >= SECONDS_BEFORE_SPAWN + AutoPlayDelaySeconds &&
+                        runElapsed - lastAutoThrowTime >= AutoPlayThrowInterval &&
+                        gameSession.Potatoes.Count < GameSession.MaxActivePotatoes)
+                    {
+                        DoAutoThrow(latestHeadPose);
+                        lastAutoThrowTime = runElapsed;
+                    }
+                    if (exportTimer >= StateExportInterval)
+                    {
+                        exportTimer = 0f;
+                        ExportState();
                     }
                 }
                 else if (mickeyRenderer != null)
@@ -368,6 +418,69 @@ namespace HololensGo
             if (!wasAccepted)
             {
                 Debug.WriteLine("Potato throw ignored because the active projectile budget is full.");
+            }
+        }
+
+        /// <summary>
+        /// Autoplay throw aimed at the live target position (for e2e / hands-free play).
+        /// </summary>
+        void DoAutoThrow(SpatialPointerPose headPose)
+        {
+            if (headPose == null) return;
+            Vector3 origin = headPose.Head.Position;
+            Vector3 target = gameSession.TargetPosition;
+            Vector3 delta = target - origin;
+            float dist = delta.Length();
+            if (dist < 0.05f) return;
+            Vector3 dir = delta / dist;
+            float speed = Math.Min(dist / 0.15f, 50f); // fast: short flight minimizes gravity drop so the throw hits the floor-level target
+            gameSession.TryThrow(new Potato
+            {
+                Position = origin + dir * 0.1f,
+                Velocity = dir * speed,
+                Lifetime = 0f
+            });
+        }
+
+        /// <summary>
+        /// Returns the current session state as a single line. Reads a locked snapshot so a
+        /// /state client can never see Score from one step and Hits/Combo from another.
+        /// </summary>
+        string GetStateLine()
+        {
+            return GameSession.FormatStateLine(gameSession.CreateSnapshot());
+        }
+
+        /// <summary>
+        /// Writes the current GameSession state to the app's LocalFolder for e2e inspection.
+        /// </summary>
+        void ExportState()
+        {
+            try
+            {
+                var folder = Windows.Storage.ApplicationData.Current.LocalFolder;
+                var path = System.IO.Path.Combine(folder.Path, StateFileName);
+                System.IO.File.WriteAllText(path, GetStateLine());
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("state export failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Starts the loopback state server on localhost:<StatePort> (see
+        /// LoopbackStateServer for per-client concurrency and I/O timeouts).
+        /// </summary>
+        void StartStateServer()
+        {
+            try
+            {
+                stateServer = new LoopbackStateServer(StatePort, GetStateLine);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("state server failed: " + ex.Message);
             }
         }
 

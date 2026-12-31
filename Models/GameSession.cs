@@ -20,9 +20,10 @@ namespace HololensGo.Models
         public const float MaximumFrameSeconds = 0.25f;
 
         private readonly List<Potato> potatoes = new List<Potato>();
+        private readonly object stateGate = new object();
         private Vector3 targetSpawnPosition;
         private float targetRespawnRemaining;
-        private float targetMotionTime;
+        private float targetPhase;
         private double simulationAccumulator;
 
         public IReadOnlyList<Potato> Potatoes => potatoes;
@@ -43,6 +44,16 @@ namespace HololensGo.Models
         public float BounceRestitution { get; set; } = 0.45f;
         public float GroundFriction { get; set; } = 0.72f;
 
+        // Combo-scaled difficulty: once the combo passes DifficultyRampStartCombo the
+        // target drifts faster, reaching DifficultyRampMaxMultiplier at
+        // DifficultyRampFullCombo. Reset() clears the combo, so the ramp resets too.
+        public float DifficultyRampStartCombo { get; set; } = 3f;
+        public float DifficultyRampFullCombo { get; set; } = 8f;
+        public float DifficultyRampMaxMultiplier { get; set; } = 1.6f;
+        public bool PerfectThrowEnabled { get; set; }                  // opt-in headshot bonus (off by default)
+        public float PerfectThrowRadiusMeters { get; set; } = 0.05f;    // closest-approach radius for a perfect throw
+        public int PerfectThrowBonusPoints { get; set; } = 150;
+
         /// <summary>
         /// Makes the target available at a known world-space position.
         /// </summary>
@@ -52,7 +63,7 @@ namespace HololensGo.Models
             TargetPosition = position;
             TargetVisible = true;
             targetRespawnRemaining = 0f;
-            targetMotionTime = 0f;
+            targetPhase = 0f;
         }
 
         /// <summary>
@@ -65,7 +76,7 @@ namespace HololensGo.Models
             targetSpawnPosition = Vector3.Zero;
             TargetVisible = false;
             targetRespawnRemaining = 0f;
-            targetMotionTime = 0f;
+            targetPhase = 0f;
             simulationAccumulator = 0.0;
             Score = 0;
             Hits = 0;
@@ -101,16 +112,44 @@ namespace HololensGo.Models
                 return result;
             }
 
-            float acceptedSeconds = Math.Min(elapsedSeconds, MaximumFrameSeconds);
-            simulationAccumulator += acceptedSeconds;
-            while (simulationAccumulator + 0.000001 >= SimulationStepSeconds)
+            // Hold the gate for the whole step so /state snapshots (CreateSnapshot) can never
+            // observe a half-applied update: every field in a snapshot comes from one step.
+            lock (stateGate)
             {
-                SimulateStep(SimulationStepSeconds, worldOrigin, floorHeight, result);
-                simulationAccumulator = Math.Max(0.0, simulationAccumulator - SimulationStepSeconds);
-            }
+                float acceptedSeconds = Math.Min(elapsedSeconds, MaximumFrameSeconds);
+                simulationAccumulator += acceptedSeconds;
+                while (simulationAccumulator + 0.000001 >= SimulationStepSeconds)
+                {
+                    SimulateStep(SimulationStepSeconds, worldOrigin, floorHeight, result);
+                    simulationAccumulator = Math.Max(0.0, simulationAccumulator - SimulationStepSeconds);
+                }
 
-            ElapsedSeconds += acceptedSeconds;
+                ElapsedSeconds += acceptedSeconds;
+            }
             return result;
+        }
+
+        /// <summary>
+        /// Captures a consistent copy of the state exposed by /state. Must be called under
+        /// the same gate as Update so fields never come from different simulation steps.
+        /// </summary>
+        public GameStateSnapshot CreateSnapshot()
+        {
+            lock (stateGate)
+            {
+                return new GameStateSnapshot
+                {
+                    Score = Score,
+                    Combo = Combo,
+                    Hits = Hits,
+                    Misses = Misses,
+                    BestCombo = BestCombo,
+                    TargetVisible = TargetVisible,
+                    Potatoes = potatoes.Count,
+                    ElapsedSeconds = ElapsedSeconds,
+                    TargetPosition = TargetPosition
+                };
+            }
         }
 
         private void SimulateStep(float elapsedSeconds, Vector3 worldOrigin, float floorHeight, GameUpdateResult result)
@@ -132,7 +171,13 @@ namespace HololensGo.Models
                 {
                     potato.HasCollided = true;
                     potatoes.RemoveAt(i);
-                    RegisterHit(result);
+                    // The projectile is removed on first touch, but the headshot bonus must
+                    // use the closest approach *through* the target: for a slow throw the
+                    // first touch is at the near edge, so continue the trajectory on a copy
+                    // and take the minimum distance to the target centre.
+                    float segmentApproach = DistancePointToSegment(TargetPosition, previousPosition, potato.Position);
+                    float closestApproach = Math.Min(segmentApproach, EvaluateClosestApproach(potato, TargetPosition, floorHeight));
+                    RegisterHit(result, closestApproach);
                     continue;
                 }
 
@@ -158,7 +203,7 @@ namespace HololensGo.Models
             if (targetRespawnRemaining <= 0f)
             {
                 TargetVisible = true;
-                targetMotionTime = 0f;
+                targetPhase = 0f;
                 TargetPosition = targetSpawnPosition;
                 result.TargetRespawned = true;
             }
@@ -171,11 +216,23 @@ namespace HololensGo.Models
                 return;
             }
 
-            targetMotionTime += elapsedSeconds;
+            // Combo-scaled drift speed: ramp from base up to DifficultyRampMaxMultiplier
+            // as the combo rises from DifficultyRampStartCombo to DifficultyRampFullCombo.
+            // Normalize by the number of combos in the ramp so FullCombo reaches the cap
+            // exactly (combo StartCombo is base speed, combo FullCombo is max multiplier).
+            float baseSpeed = Math.Max(0f, TargetDriftRadiansPerSecond);
+            float span = Math.Max(1e-3f, DifficultyRampFullCombo - DifficultyRampStartCombo);
+            float rampT = (Combo - DifficultyRampStartCombo) / span;
+            float clamped = Math.Max(0f, Math.Min(1f, rampT));
+            float multiplier = 1f + (Math.Max(1f, DifficultyRampMaxMultiplier) - 1f) * clamped;
+            float angularSpeed = baseSpeed * multiplier;
+
+            // Advance the phase by this substep's angular speed so a multiplier change
+            // (e.g. a miss resetting the combo) preserves target position continuity.
+            targetPhase += elapsedSeconds * angularSpeed;
+            float phase = targetPhase;
             float radius = Math.Max(0f, TargetDriftRadiusMeters);
             float bobHeight = Math.Max(0f, TargetBobHeightMeters);
-            float angularSpeed = Math.Max(0f, TargetDriftRadiansPerSecond);
-            float phase = targetMotionTime * angularSpeed;
 
             TargetPosition = targetSpawnPosition + new Vector3(
                 Cos(phase) * radius,
@@ -183,7 +240,81 @@ namespace HololensGo.Models
                 Sin(phase) * radius * 0.55f);
         }
 
-        private void RegisterHit(GameUpdateResult result)
+        private static float DistancePointToSegment(Vector3 point, Vector3 a, Vector3 b)
+        {
+            Vector3 ab = b - a;
+            float denom = Vector3.Dot(ab, ab);
+            if (denom <= 1e-8f) return Vector3.Distance(point, a);
+            float t = Math.Max(0f, Math.Min(1f, Vector3.Dot(point - a, ab) / denom));
+            return Vector3.Distance(point, a + ab * t);
+        }
+
+        /// <summary>
+        /// Continues the projectile's trajectory (on a copy, with the same gravity/floor
+        /// behaviour) past the collision point and returns the closest distance to the
+        /// target centre. Stops early once the projectile is clearly past the target.
+        /// </summary>
+        private float EvaluateClosestApproach(Potato potato, Vector3 targetPosition, float floorHeight)
+        {
+            var probe = new Potato
+            {
+                Position = potato.Position,
+                Velocity = potato.Velocity,
+                Lifetime = potato.Lifetime,
+                BounceCount = potato.BounceCount,
+                HasCollided = true
+            };
+
+            float min = Vector3.Distance(probe.Position, targetPosition);
+            float previousSegmentMin = min;
+            float increasingTime = 0f;
+            const float horizonSeconds = 1f;
+            float elapsed = 0f;
+
+            while (elapsed < horizonSeconds && !probe.HasExpired)
+            {
+                Vector3 before = probe.Position;
+                probe.Tick(SimulationStepSeconds);
+
+                // Measure the whole substep segment before the floor bounce, matching the
+                // main collision check: a fast throw can pass through the perfect-throw
+                // radius between ticks and the endpoint alone would miss it.
+                float segmentMin = DistancePointToSegment(targetPosition, before, probe.Position);
+                if (segmentMin < min)
+                {
+                    min = segmentMin;
+                }
+
+                if (segmentMin > previousSegmentMin + 1e-6f)
+                {
+                    increasingTime += SimulationStepSeconds;
+                }
+                else
+                {
+                    increasingTime = 0f;
+                }
+                previousSegmentMin = segmentMin;
+
+                BounceOffFloor(probe, floorHeight);
+
+                float distance = Vector3.Distance(probe.Position, targetPosition);
+                if (distance < min)
+                {
+                    min = distance;
+                }
+
+                elapsed += SimulationStepSeconds;
+
+                if (increasingTime > 0.4f)
+                {
+                    break; // clear of the target; nothing closer ahead
+                }
+            }
+
+            return min;
+        }
+
+        private void RegisterHit(GameUpdateResult result, float closestApproach)
         {
             TargetVisible = false;
             targetRespawnRemaining = Math.Max(0.1f, TargetRespawnDelaySeconds);
@@ -191,9 +322,12 @@ namespace HololensGo.Models
             Combo++;
             BestCombo = Math.Max(BestCombo, Combo);
 
-            // Consecutive throws increase the reward, capped to keep the score readable.
-            int comboBonus = Math.Min(Combo - 1, 4);
+            // Consecutive throws increase the reward, scaling up to combo 10 (bonus cap 8)
+            // so high combos stay rewarding as the drift ramp makes them harder.
+            int comboBonus = Math.Min(Combo - 1, 8);
             Score += 100 + (comboBonus * 25);
+            if (PerfectThrowEnabled && closestApproach < PerfectThrowRadiusMeters)
+                Score += PerfectThrowBonusPoints; // perfect throw (headshot)
             result.TargetHit = true;
             result.ProjectilesRemoved++;
         }
@@ -265,6 +399,36 @@ namespace HololensGo.Models
         {
             return Math.Max(minimum, Math.Min(maximum, value));
         }
+
+        /// <summary>
+        /// Formats an immutable snapshot as the single-line state readout shared by the app,
+        /// the loopback server, and the desktop harness.
+        /// </summary>
+        public static string FormatStateLine(GameStateSnapshot snapshot)
+        {
+            return string.Format(
+                "Score={0};Combo={1};Hits={2};Misses={3};BestCombo={4};TargetVisible={5};Potatoes={6};Elapsed={7:F2};TargetX={8:F3};TargetY={9:F3};TargetZ={10:F3}",
+                snapshot.Score, snapshot.Combo, snapshot.Hits, snapshot.Misses, snapshot.BestCombo,
+                snapshot.TargetVisible ? 1 : 0, snapshot.Potatoes, snapshot.ElapsedSeconds,
+                snapshot.TargetPosition.X, snapshot.TargetPosition.Y, snapshot.TargetPosition.Z);
+        }
+    }
+
+    /// <summary>
+    /// Immutable copy of the fields exposed by /state, captured under the session gate so a
+    /// reader can never mix values from different simulation steps.
+    /// </summary>
+    public sealed class GameStateSnapshot
+    {
+        public int Score { get; internal set; }
+        public int Combo { get; internal set; }
+        public int Hits { get; internal set; }
+        public int Misses { get; internal set; }
+        public int BestCombo { get; internal set; }
+        public bool TargetVisible { get; internal set; }
+        public int Potatoes { get; internal set; }
+        public float ElapsedSeconds { get; internal set; }
+        public Vector3 TargetPosition { get; internal set; }
     }
 
     /// <summary>
